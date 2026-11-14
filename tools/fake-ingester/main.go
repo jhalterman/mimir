@@ -17,9 +17,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"regexp"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -66,6 +68,8 @@ type config struct {
 	MaxConcurrentStreams       uint
 	UnregisterOnExit           bool
 	UnregisterPropagationDelay time.Duration
+	MutexProfileFraction       int
+	BlockProfileRate           int
 	RemovePartitionsOnExit     bool
 
 	InstanceRing  kv.Config
@@ -94,6 +98,8 @@ func (c *config) registerFlags(f *flag.FlagSet) {
 	f.IntVar(&c.ResponseCacheBytes, "response-cache-bytes", 1<<30, "Byte budget for cached QueryStream responses.")
 	f.UintVar(&c.MaxConcurrentStreams, "grpc-max-concurrent-streams", 10000, "Max concurrent gRPC streams per connection.")
 	f.BoolVar(&c.UnregisterOnExit, "unregister-on-exit", true, "Remove instances and partition owners from the rings on exit.")
+	f.IntVar(&c.MutexProfileFraction, "mutex-profile-fraction", 0, "Sample 1 in N mutex contention events for /debug/pprof/mutex. 0 disables mutex profiling.")
+	f.IntVar(&c.BlockProfileRate, "block-profile-rate", 0, "Sample one blocking event per this many nanoseconds blocked for /debug/pprof/block. 0 disables block profiling.")
 	f.DurationVar(&c.UnregisterPropagationDelay, "unregister-propagation-delay", 5*time.Second, "With -unregister-on-exit: how long to keep serving and gossiping after unregistering, so the removal reaches the queriers before this process leaves memberlist.")
 	f.BoolVar(&c.RemovePartitionsOnExit, "remove-partitions-on-exit", false, "Also remove partitions on exit (final teardown only).")
 
@@ -217,7 +223,14 @@ func run(cfg config, logger log.Logger) error {
 	go r.run(ctx, cfg.HeartbeatPeriod)
 
 	// HTTP: metrics, runtime config, readiness.
+	runtime.SetMutexProfileFraction(cfg.MutexProfileFraction)
+	runtime.SetBlockProfileRate(cfg.BlockProfileRate)
 	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ready\n") })
 	mux.HandleFunc("/config", configHandler(holder))
