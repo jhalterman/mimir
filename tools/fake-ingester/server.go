@@ -70,6 +70,8 @@ type serverMetrics struct {
 	responseBytes prometheus.Histogram
 	// What a querier waits on before it can evaluate: the time until the last series message is sent.
 	seriesPhase prometheus.Histogram
+	// Time from a request's headers arriving at the connection to its handler starting.
+	dispatch prometheus.Histogram
 
 	cacheRequests *prometheus.CounterVec
 	cacheBytes    prometheus.Gauge
@@ -98,6 +100,10 @@ func newServerMetrics(reg prometheus.Registerer) *serverMetrics {
 			Name: "fake_ingester_query_stream_series_phase_seconds", Help: "Time from a QueryStream request's start until its last series message was sent.",
 			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10),
 		}),
+		dispatch: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name: "fake_ingester_query_stream_dispatch_seconds", Help: "Time from a QueryStream request's headers arriving to its handler starting.",
+			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10),
+		}),
 		responseBytes: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name: "fake_ingester_query_stream_response_bytes", Help: "Bytes a QueryStream request sent.",
 			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(1024, 4, 10),
@@ -107,7 +113,7 @@ func newServerMetrics(reg prometheus.Registerer) *serverMetrics {
 		cacheBytes:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_response_cache_bytes", Help: "Bytes held by the QueryStream response cache."}),
 		cacheEntries:  prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_response_cache_entries", Help: "Entries in the QueryStream response cache."}),
 	}
-	reg.MustRegister(m.requests, m.duration, m.series, m.inflight, m.streamSend, m.streamDelay, m.responseBytes, m.seriesPhase, m.cacheRequests, m.cacheBytes, m.cacheEntries)
+	reg.MustRegister(m.requests, m.duration, m.series, m.inflight, m.streamSend, m.streamDelay, m.responseBytes, m.seriesPhase, m.dispatch, m.cacheRequests, m.cacheBytes, m.cacheEntries)
 	return m
 }
 
@@ -133,6 +139,9 @@ func tenantOf(ctx context.Context) (string, error) {
 }
 
 // --- QueryStream ---
+
+// receivedAtKey holds when a request's headers arrived, set by the server's tap handle.
+type receivedAtKey struct{}
 
 // preEncoded is a QueryStreamResponse whose wire bytes were produced once and are replayed on
 // every send. Mimir's gRPC codec calls Size and MarshalWithSize, which return the cached bytes.
@@ -201,6 +210,14 @@ func (c *responseCache) getOrBuild(key string, build func() *cachedStream) *cach
 func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_QueryStreamServer) (err error) {
 	start := time.Now()
 	ctx := stream.Context()
+	var dispatch, deadlineLeft time.Duration
+	if at, ok := ctx.Value(receivedAtKey{}).(time.Time); ok {
+		dispatch = start.Sub(at)
+		f.s.metrics.dispatch.Observe(dispatch.Seconds())
+		if dl, ok := ctx.Deadline(); ok {
+			deadlineLeft = dl.Sub(at)
+		}
+	}
 	inflight, done := f.begin("QueryStream")
 	defer func() { done(err) }()
 	st := f.s.cfg.get()
@@ -276,8 +293,16 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 	}
 	seriesPhase := time.Since(start)
 	f.s.metrics.seriesPhase.Observe(seriesPhase.Seconds())
+	// Log every partition of a small sample of queries, so arrival skew across a query's
+	// partitions can be read from how much of the client's deadline was left on arrival.
+	queryKey := fmt.Sprintf("%s|%s|%d|%d|%d|%d", tenant, sel.key, req.StartTimestampMs, req.EndTimestampMs, sel.shardIndex, sel.shards) + sel.ampSuffixStr
+	if hashUnit("sample", queryKey) < 0.0005 {
+		level.Info(f.s.logger).Log("msg", "sampled QueryStream", "query", strconv.FormatUint(uint64(hashUnit(queryKey)*(1<<53)), 36), "fake", f.id,
+			"deadline_left_on_arrival", deadlineLeft, "dispatch", dispatch, "series_phase", seriesPhase, "injected", first+seriesRest, "series", cs.series)
+	}
 	if seriesPhase > time.Second {
 		level.Warn(f.s.logger).Log("msg", "slow QueryStream series phase", "fake", f.id, "tenant", tenant, "series_phase", seriesPhase,
+			"dispatch", dispatch, "deadline_left_on_arrival", deadlineLeft,
 			"build", built, "injected", first+seriesRest, "send_blocked", sendTime, "series", cs.series, "series_msgs", len(cs.seriesMsgs),
 			"bytes_sent", sent, "inflight_at_start", inflight, "inflight_now", f.inflight.Load())
 	}

@@ -41,6 +41,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/tap"
 
 	"github.com/grafana/mimir/pkg/compartments"
 	"github.com/grafana/mimir/pkg/ingester/client"
@@ -164,7 +165,10 @@ func run(cfg config, logger log.Logger) error {
 	defer cancel()
 
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	reg.MustRegister(
+		collectors.NewGoCollector(collectors.WithGoCollectorRuntimeMetrics(collectors.GoRuntimeMetricsRule{Matcher: regexp.MustCompile(`^/sched/latencies:seconds$`)})),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
 
 	holder := &configHolder{}
 	if err := loadConfigFile(holder, cfg.RuntimeConfigFile); err != nil {
@@ -262,6 +266,11 @@ func newGRPCServer(maxStreams uint) *grpc.Server {
 		grpc.ChainUnaryInterceptor(middleware.ServerUserHeaderInterceptor),
 		grpc.ChainStreamInterceptor(middleware.StreamServerUserHeaderInterceptor),
 		grpc.MaxConcurrentStreams(uint32(maxStreams)),
+		// Runs in the connection's reader goroutine when a request's headers arrive, so QueryStream
+		// can tell how long the request waited to be dispatched to its handler.
+		grpc.InTapHandle(func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+			return context.WithValue(ctx, receivedAtKey{}, time.Now()), nil
+		}),
 		grpc.MaxSendMsgSize(100<<20),
 		grpc.MaxRecvMsgSize(100<<20),
 		// Queriers ping idle connections; accept that rather than closing them.
