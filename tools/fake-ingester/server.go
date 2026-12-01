@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/grafana/mimir/pkg/compartments"
@@ -297,7 +298,16 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 	// partitions can be read from how much of the client's deadline was left on arrival.
 	queryKey := fmt.Sprintf("%s|%s|%d|%d|%d|%d", tenant, sel.key, req.StartTimestampMs, req.EndTimestampMs, sel.shardIndex, sel.shards) + sel.ampSuffixStr
 	if hashUnit("sample", queryKey) < 0.0005 {
-		level.Info(f.s.logger).Log("msg", "sampled QueryStream", "query", strconv.FormatUint(uint64(hashUnit(queryKey)*(1<<53)), 36), "fake", f.id,
+		var traceID string
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			if v := md.Get("traceparent"); len(v) > 0 {
+				traceID = v[0]
+			} else if v := md.Get("uber-trace-id"); len(v) > 0 {
+				traceID = v[0]
+			}
+		}
+		level.Info(f.s.logger).Log("msg", "sampled QueryStream", "query", strconv.FormatUint(uint64(hashUnit(queryKey)*(1<<53)), 36), "fake", f.id, "trace", traceID,
+			"received_at", start.Add(-dispatch).UTC().Format(time.RFC3339Nano),
 			"deadline_left_on_arrival", deadlineLeft, "dispatch", dispatch, "series_phase", seriesPhase, "injected", first+seriesRest, "series", cs.series)
 	}
 	if seriesPhase > time.Second {
