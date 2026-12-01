@@ -48,6 +48,7 @@ func newTestShared(t *testing.T, rc RuntimeConfig, topo Topology) *shared {
 		resps:   newResponseCache(64<<20, metrics),
 		metrics: metrics,
 		now:     time.Now,
+		logger:  log.NewNopLogger(),
 	}
 }
 

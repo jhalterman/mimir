@@ -183,6 +183,7 @@ func run(cfg config, logger log.Logger) error {
 		resps:   newResponseCache(cfg.ResponseCacheBytes, metrics),
 		metrics: metrics,
 		now:     time.Now,
+		logger:  logger,
 	}
 
 	// Start one gRPC server per fake.

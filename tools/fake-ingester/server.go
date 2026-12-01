@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/user"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
@@ -37,6 +39,7 @@ type shared struct {
 	resps   *responseCache
 	metrics *serverMetrics
 	now     func() time.Time
+	logger  log.Logger
 }
 
 // fake is one fake ingester: one instance ID, one partition, one gRPC server.
@@ -65,6 +68,8 @@ type serverMetrics struct {
 	streamSend    prometheus.Histogram
 	streamDelay   prometheus.Histogram
 	responseBytes prometheus.Histogram
+	// What a querier waits on before it can evaluate: the time until the last series message is sent.
+	seriesPhase prometheus.Histogram
 
 	cacheRequests *prometheus.CounterVec
 	cacheBytes    prometheus.Gauge
@@ -89,6 +94,10 @@ func newServerMetrics(reg prometheus.Registerer) *serverMetrics {
 			Name: "fake_ingester_query_stream_injected_delay_seconds", Help: "Delay the latency model injected into a QueryStream request.",
 			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10),
 		}),
+		seriesPhase: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name: "fake_ingester_query_stream_series_phase_seconds", Help: "Time from a QueryStream request's start until its last series message was sent.",
+			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10),
+		}),
 		responseBytes: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name: "fake_ingester_query_stream_response_bytes", Help: "Bytes a QueryStream request sent.",
 			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(1024, 4, 10),
@@ -98,7 +107,7 @@ func newServerMetrics(reg prometheus.Registerer) *serverMetrics {
 		cacheBytes:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_response_cache_bytes", Help: "Bytes held by the QueryStream response cache."}),
 		cacheEntries:  prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_response_cache_entries", Help: "Entries in the QueryStream response cache."}),
 	}
-	reg.MustRegister(m.requests, m.duration, m.series, m.inflight, m.streamSend, m.streamDelay, m.responseBytes, m.cacheRequests, m.cacheBytes, m.cacheEntries)
+	reg.MustRegister(m.requests, m.duration, m.series, m.inflight, m.streamSend, m.streamDelay, m.responseBytes, m.seriesPhase, m.cacheRequests, m.cacheBytes, m.cacheEntries)
 	return m
 }
 
@@ -190,6 +199,7 @@ func (c *responseCache) getOrBuild(key string, build func() *cachedStream) *cach
 }
 
 func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_QueryStreamServer) (err error) {
+	start := time.Now()
 	ctx := stream.Context()
 	inflight, done := f.begin("QueryStream")
 	defer func() { done(err) }()
@@ -227,6 +237,7 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 	cs := f.s.resps.getOrBuild(key, func() *cachedStream {
 		return buildStream(f.s.router, tenant, sel, f.compartment, f.partition, n, chunks, batch)
 	})
+	built := time.Since(start)
 	f.s.metrics.series.WithLabelValues("QueryStream").Add(float64(cs.series))
 
 	total := delayFor(st, "QueryStream", sel.key+strconv.FormatInt(req.StartTimestampMs, 10)+strconv.FormatInt(req.EndTimestampMs, 10), f.id, cs.series, cs.chunks, now, inflight)
@@ -262,6 +273,13 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 		if err := send(m); err != nil {
 			return err
 		}
+	}
+	seriesPhase := time.Since(start)
+	f.s.metrics.seriesPhase.Observe(seriesPhase.Seconds())
+	if seriesPhase > time.Second {
+		level.Warn(f.s.logger).Log("msg", "slow QueryStream series phase", "fake", f.id, "tenant", tenant, "series_phase", seriesPhase,
+			"build", built, "injected", first+seriesRest, "send_blocked", sendTime, "series", cs.series, "series_msgs", len(cs.seriesMsgs),
+			"bytes_sent", sent, "inflight_at_start", inflight, "inflight_now", f.inflight.Load())
 	}
 	for _, m := range cs.chunkMsgs {
 		if err := sleepCtx(ctx, chunkRest/time.Duration(len(cs.chunkMsgs))); err != nil {
