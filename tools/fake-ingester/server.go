@@ -60,6 +60,12 @@ type serverMetrics struct {
 	series   *prometheus.CounterVec
 	inflight prometheus.Gauge
 
+	// QueryStream time split: blocked in SendMsg (the client isn't reading, or the network is
+	// slow) against the delay the latency model injects.
+	streamSend    prometheus.Histogram
+	streamDelay   prometheus.Histogram
+	responseBytes prometheus.Histogram
+
 	cacheRequests *prometheus.CounterVec
 	cacheBytes    prometheus.Gauge
 	cacheEntries  prometheus.Gauge
@@ -75,11 +81,24 @@ func newServerMetrics(reg prometheus.Registerer) *serverMetrics {
 		series:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "fake_ingester_series_returned_total", Help: "Series returned, by RPC."}, []string{"rpc"}),
 		inflight: prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_inflight_requests", Help: "Requests in flight across all fakes in this process."}),
 
+		streamSend: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name: "fake_ingester_query_stream_send_seconds", Help: "Time a QueryStream request spent blocked sending its messages.",
+			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10),
+		}),
+		streamDelay: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name: "fake_ingester_query_stream_injected_delay_seconds", Help: "Delay the latency model injected into a QueryStream request.",
+			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(0.0001, 4, 10),
+		}),
+		responseBytes: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name: "fake_ingester_query_stream_response_bytes", Help: "Bytes a QueryStream request sent.",
+			NativeHistogramBucketFactor: 1.1, Buckets: prometheus.ExponentialBuckets(1024, 4, 10),
+		}),
+
 		cacheRequests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "fake_ingester_response_cache_requests_total", Help: "QueryStream response cache lookups, by result (hit or miss)."}, []string{"result"}),
 		cacheBytes:    prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_response_cache_bytes", Help: "Bytes held by the QueryStream response cache."}),
 		cacheEntries:  prometheus.NewGauge(prometheus.GaugeOpts{Name: "fake_ingester_response_cache_entries", Help: "Entries in the QueryStream response cache."}),
 	}
-	reg.MustRegister(m.requests, m.duration, m.series, m.inflight, m.cacheRequests, m.cacheBytes, m.cacheEntries)
+	reg.MustRegister(m.requests, m.duration, m.series, m.inflight, m.streamSend, m.streamDelay, m.responseBytes, m.cacheRequests, m.cacheBytes, m.cacheEntries)
 	return m
 }
 
@@ -216,6 +235,21 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 	seriesRest := time.Duration(float64(total) * lc.SeriesShare)
 	chunkRest := total - first - seriesRest
 
+	var sendTime time.Duration
+	sent := 0
+	defer func() {
+		f.s.metrics.streamSend.Observe(sendTime.Seconds())
+		f.s.metrics.streamDelay.Observe(total.Seconds())
+		f.s.metrics.responseBytes.Observe(float64(sent))
+	}()
+	send := func(m *preEncoded) error {
+		start := time.Now()
+		err := stream.SendMsg(m)
+		sendTime += time.Since(start)
+		sent += len(m.b)
+		return err
+	}
+
 	if err := sleepCtx(ctx, first); err != nil {
 		return status.FromContextError(err).Err()
 	}
@@ -225,7 +259,7 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 				return status.FromContextError(err).Err()
 			}
 		}
-		if err := stream.SendMsg(m); err != nil {
+		if err := send(m); err != nil {
 			return err
 		}
 	}
@@ -233,7 +267,7 @@ func (f *fake) QueryStream(req *client.QueryRequest, stream client.Ingester_Quer
 		if err := sleepCtx(ctx, chunkRest/time.Duration(len(cs.chunkMsgs))); err != nil {
 			return status.FromContextError(err).Err()
 		}
-		if err := stream.SendMsg(m); err != nil {
+		if err := send(m); err != nil {
 			return err
 		}
 	}
