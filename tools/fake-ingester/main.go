@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,6 +70,7 @@ type config struct {
 	MaxConcurrentStreams       uint
 	UnregisterOnExit           bool
 	UnregisterPropagationDelay time.Duration
+	GracefulStopTimeout        time.Duration
 	MutexProfileFraction       int
 	BlockProfileRate           int
 	RemovePartitionsOnExit     bool
@@ -101,6 +103,7 @@ func (c *config) registerFlags(f *flag.FlagSet) {
 	f.BoolVar(&c.UnregisterOnExit, "unregister-on-exit", true, "Remove instances and partition owners from the rings on exit.")
 	f.IntVar(&c.MutexProfileFraction, "mutex-profile-fraction", 0, "Sample 1 in N mutex contention events for /debug/pprof/mutex. 0 disables mutex profiling.")
 	f.IntVar(&c.BlockProfileRate, "block-profile-rate", 0, "Sample one blocking event per this many nanoseconds blocked for /debug/pprof/block. 0 disables block profiling.")
+	f.DurationVar(&c.GracefulStopTimeout, "graceful-stop-timeout", 15*time.Second, "On exit, how long to let in-flight requests finish before closing their connections. Keep unregister, -unregister-propagation-delay and this within the pod's termination grace period.")
 	f.DurationVar(&c.UnregisterPropagationDelay, "unregister-propagation-delay", 5*time.Second, "With -unregister-on-exit: how long to keep serving and gossiping after unregistering, so the removal reaches the queriers before this process leaves memberlist.")
 	f.BoolVar(&c.RemovePartitionsOnExit, "remove-partitions-on-exit", false, "Also remove partitions on exit (final teardown only).")
 
@@ -254,11 +257,37 @@ func run(cfg config, logger log.Logger) error {
 		}
 		ucancel()
 	}
-	for _, srv := range servers {
-		srv.Stop()
-	}
+	gracefulStop(servers, cfg.GracefulStopTimeout, logger)
 	_ = httpSrv.Close()
 	return nil
+}
+
+// gracefulStop stops the servers from accepting new requests and waits up to timeout for in-flight
+// ones to finish, so an evicted pod doesn't fail the queries it is serving. Streams still open after
+// the timeout, such as ones a querier is reading slowly, are closed.
+func gracefulStop(servers []*grpc.Server, timeout time.Duration, logger log.Logger) {
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for _, srv := range servers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				srv.GracefulStop()
+			}()
+		}
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		level.Info(logger).Log("msg", "in-flight requests finished")
+	case <-time.After(timeout):
+		level.Warn(logger).Log("msg", "in-flight requests did not finish in time, closing them", "timeout", timeout)
+		for _, srv := range servers {
+			srv.Stop()
+		}
+	}
 }
 
 func newGRPCServer(maxStreams uint) *grpc.Server {
