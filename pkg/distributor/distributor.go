@@ -3828,14 +3828,19 @@ func (d *Distributor) adjustQueryRequestLimit(ctx context.Context, userID string
 
 	var shardSize int
 	if d.cfg.Compartments.Enabled {
-		// Sum the active partitions only across the compartments this query actually targets (the same set
-		// getIngesterReplicationSetsForQuery queries for the same now), otherwise a query pinned to a subset of
-		// compartments would divide its limit by the whole cluster's partitions and cap results below the
-		// requested limit.
+		// Series are sharded by metric name across compartments first, and by series hash across the partitions
+		// of a compartment second. So series are spread evenly over the partitions of a compartment, but not
+		// over the compartments: all the series that match the query can be in one of the compartments this
+		// query targets (the same set getIngesterReplicationSetsForQuery queries for the same now). Divide the
+		// limit only within a compartment, using the smallest targeted compartment, so that the partitions of
+		// any compartment can return the whole limit. The distributor caps the merged result at the limit.
 		for _, c := range d.readCompartmentsForQuery(userID, from, to, d.partitionsLookbackPeriod(userID), now, matchers) {
 			// ShuffleShardSize handles cases when a tenant has 0 or negative number of shards, or more shards than
 			// the number of active partitions in the ring.
-			shardSize += d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
+			compartmentShardSize := d.partitionInstanceRings.Get(c).PartitionRing().ShuffleShardSize(d.limits.IngestionPartitionsTenantShardSize(userID))
+			if compartmentShardSize > 0 && (shardSize == 0 || compartmentShardSize < shardSize) {
+				shardSize = compartmentShardSize
+			}
 		}
 	} else if d.cfg.IngestStorageConfig.Enabled {
 		// Get the number of active partitions in the ring. Here the ShuffleShardSize handles cases when a tenant has 0 or negative

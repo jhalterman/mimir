@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -395,46 +397,49 @@ func TestDistributor_LabelNames_Compartments(t *testing.T) {
 	})
 }
 
-// TestDistributor_adjustQueryRequestLimit_Compartments verifies the per-query limit is divided by the
-// active partition count of only the compartments the query targets, not the whole cluster.
+// TestDistributor_adjustQueryRequestLimit_Compartments verifies the per-query limit is divided by the active
+// partition count of a single compartment, the smallest one that the query targets, and not by the partitions
+// of all the targeted compartments: series are sharded by metric name across compartments, so all the matching
+// series can be in one of them.
 func TestDistributor_adjustQueryRequestLimit_Compartments(t *testing.T) {
-	const (
-		tenantID        = "user"
-		numCompartments = 2
-	)
+	const tenantID = "user"
+
+	// Compartment 0 has 4 active partitions, and compartment 1 has 2.
+	partitionCounts := []int{4, 2}
 
 	ctx := user.InjectOrgID(context.Background(), tenantID)
-	d, _, metricForCompartment := prepareCompartmentsQueryTestDistributor(t, tenantID, numCompartments)
+	d, _, metricForCompartment := prepareCompartmentsQueryTestDistributorWithPartitionCounts(t, tenantID, partitionCounts, nil)
+	pinnedTo := func(c int) []*labels.Matcher {
+		return []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[c])}
+	}
 
-	// A fan-out query (no metric-name matcher) targets all compartments; with one active partition each,
-	// the shard size sums to numCompartments, so a larger limit is divided by it (rounded up).
-	assert.Equal(t, 5, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, 10))
+	// A fan-out query (no metric-name matcher) targets both compartments. The limit is divided by the smallest
+	// one (2 partitions), so the partitions of either compartment can return the whole limit.
+	assert.Equal(t, 20, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, 40))
 	// A limit not larger than the shard size is returned unchanged.
-	assert.Equal(t, numCompartments, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, numCompartments))
+	assert.Equal(t, 2, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, 2))
 	// A zero limit (no limit) is returned unchanged.
 	assert.Equal(t, 0, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), nil, 0))
 
-	// A query pinned to a single compartment is divided by only that compartment's shard size (1 active
-	// partition here), so the limit is left intact rather than over-divided by the whole cluster.
-	pinned := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[0])}
-	assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), pinned, 10))
+	// A query pinned to a single compartment is divided by only that compartment's shard size.
+	assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), pinnedTo(0), 40))
+	assert.Equal(t, 20, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, time.Now(), pinnedTo(1), 40))
 
-	t.Run("the limit is divided across the read compartments of the compartment epochs at the given time", func(t *testing.T) {
+	t.Run("the limit is divided by the smallest read compartment of the compartment epochs at the given time", func(t *testing.T) {
 		// The metric is in read compartment 0 with 1 read compartment, and in read compartments 0 and 1
 		// during the migration to 2 read compartments.
-		movingMetric := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricForCompartment[1])}
 		migrationStart := time.Now().Truncate(time.Hour).Add(time.Hour)
 		routers := compartments.NewEpochRouters(compartments.Epochs{
 			{Type: compartments.EpochTypeStatic, ReadCompartments: 1},
 			{Start: migrationStart, Type: compartments.EpochTypeMigration, FromReadCompartments: 1, ToReadCompartments: 2, MigratedPercent: 50},
 		})
-		d, _, _ := prepareCompartmentsQueryTestDistributor(t, tenantID, numCompartments)
+		d, _, _ := prepareCompartmentsQueryTestDistributorWithPartitionCounts(t, tenantID, partitionCounts, nil)
 		d.compartmentQueryRouters = func() *compartments.EpochRouters { return routers }
 
 		// The migration epoch starts at the end of the creation grace period after the second time.
 		gracePeriod := d.limits.CreationGracePeriod(tenantID)
-		assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod-time.Millisecond), movingMetric, 10))
-		assert.Equal(t, 5, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod), movingMetric, 10))
+		assert.Equal(t, 10, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod-time.Millisecond), pinnedTo(1), 40))
+		assert.Equal(t, 20, d.adjustQueryRequestLimit(ctx, tenantID, model.Earliest, model.Latest, migrationStart.Add(-gracePeriod), pinnedTo(1), 40))
 	})
 }
 
@@ -475,17 +480,36 @@ func prepareCompartmentsQueryTestDistributor(t *testing.T, tenantID string, numC
 func prepareCompartmentsQueryTestDistributorWithRingStates(t *testing.T, tenantID string, numCompartments int, ringStates []ring.InstanceState) (*Distributor, *prometheus.Registry, []string) {
 	t.Helper()
 
+	partitionCounts := make([]int, numCompartments)
+	for c := range partitionCounts {
+		partitionCounts[c] = 1
+	}
+
+	return prepareCompartmentsQueryTestDistributorWithPartitionCounts(t, tenantID, partitionCounts, ringStates)
+}
+
+// prepareCompartmentsQueryTestDistributorWithPartitionCounts is prepareCompartmentsQueryTestDistributorWithRingStates
+// with a number of active partitions for each compartment. The partitions are numbered consecutively across the
+// compartments, and each one is owned by one ingester.
+func prepareCompartmentsQueryTestDistributorWithPartitionCounts(t *testing.T, tenantID string, partitionCounts []int, ringStates []ring.InstanceState) (*Distributor, *prometheus.Registry, []string) {
+	t.Helper()
+
+	numCompartments := len(partitionCounts)
 	activePartitions := make(map[int][]int32, numCompartments)
-	for c := 0; c < numCompartments; c++ {
-		activePartitions[c] = []int32{int32(c)}
+	numPartitions := 0
+	for c, count := range partitionCounts {
+		for i := 0; i < count; i++ {
+			activePartitions[c] = append(activePartitions[c], int32(numPartitions))
+			numPartitions++
+		}
 	}
 
 	distributors, _, regs, _ := prepare(t, prepConfig{
 		numDistributors:         1,
 		ingestStorageEnabled:    true,
-		ingestStoragePartitions: int32(numCompartments),
+		ingestStoragePartitions: int32(numPartitions),
 		ingesterStateByZone: map[string]ingesterZoneState{
-			"zone-a": {numIngesters: numCompartments, happyIngesters: numCompartments, ringStates: ringStates},
+			"zone-a": {numIngesters: numPartitions, happyIngesters: numPartitions, ringStates: ringStates},
 		},
 		ingesterDataTenantID:        tenantID,
 		replicationFactor:           1,
@@ -503,7 +527,7 @@ func prepareCompartmentsQueryTestDistributorWithRingStates(t *testing.T, tenantI
 
 	// Wait until each compartment's partition ring has discovered its active partition.
 	for c := 0; c < numCompartments; c++ {
-		test.Poll(t, 5*time.Second, 1, func() interface{} {
+		test.Poll(t, 5*time.Second, partitionCounts[c], func() interface{} {
 			return d.partitionInstanceRings.Get(c).PartitionRing().ActivePartitionsCount()
 		})
 	}
@@ -527,4 +551,81 @@ func metricNamesByCompartment(t *testing.T, router *compartments.TopicRouter, te
 		}
 	}
 	return metricForCompartment
+}
+
+// TestDistributor_MetricsForLabelMatchers_LimitWithSkewedCompartments verifies that a query that fans out to
+// several compartments returns the requested limit when all the matching series are in one compartment. Series
+// are sharded by metric name across compartments, so the matches of a query can be concentrated in one of them.
+func TestDistributor_MetricsForLabelMatchers_LimitWithSkewedCompartments(t *testing.T) {
+	const (
+		tenantID                 = "user"
+		numCompartments          = 2
+		partitionsPerCompartment = 4
+		seriesPerPartition       = 10
+		limit                    = 20
+	)
+
+	router := compartmentsTestRouter(numCompartments)
+	metricForCompartment := metricNamesByCompartment(t, router, tenantID, numCompartments)
+
+	// Compartment c owns the partitions [c*partitionsPerCompartment, (c+1)*partitionsPerCompartment), and
+	// partition p is owned by ingester-zone-a-p. All the series are in compartment 0, so there are more
+	// matching series (40) than the limit, and compartment 1 has none.
+	numPartitions := numCompartments * partitionsPerCompartment
+	activePartitions := make(map[int][]int32, numCompartments)
+	data := make([]*mimirpb.WriteRequest, numPartitions)
+	for p := 0; p < numPartitions; p++ {
+		c := p / partitionsPerCompartment
+		activePartitions[c] = append(activePartitions[c], int32(p))
+
+		data[p] = &mimirpb.WriteRequest{}
+		if c != 0 {
+			continue
+		}
+		for i := 0; i < seriesPerPartition; i++ {
+			data[p].Timeseries = append(data[p].Timeseries, makeTimeseries(
+				[]string{model.MetricNameLabel, metricForCompartment[0], "bar", "baz", "partition", strconv.Itoa(p), "sample", strconv.Itoa(i)},
+				makeSamples(0, float64(i)),
+				nil,
+				nil,
+			))
+		}
+	}
+
+	distributors, _, _, _ := prepare(t, prepConfig{
+		numDistributors:         1,
+		ingestStorageEnabled:    true,
+		ingestStoragePartitions: int32(numPartitions),
+		ingesterStateByZone: map[string]ingesterZoneState{
+			"zone-a": {numIngesters: numPartitions, happyIngesters: numPartitions},
+		},
+		ingesterDataByZone:          map[string][]*mimirpb.WriteRequest{"zone-a": data},
+		ingesterDataTenantID:        tenantID,
+		replicationFactor:           1,
+		numCompartments:             numCompartments,
+		compartmentActivePartitions: activePartitions,
+		limits:                      prepareDefaultLimits(),
+		configure: func(cfg *Config) {
+			cfg.Compartments.Enabled = true
+			cfg.Compartments.Read.NumCompartments = numCompartments
+			cfg.IngestStorageConfig.KafkaConfig.Topic = compartmentsTestTopicFormat
+		},
+	})
+	require.Len(t, distributors, 1)
+	d := distributors[0]
+
+	for c := 0; c < numCompartments; c++ {
+		test.Poll(t, 5*time.Second, partitionsPerCompartment, func() interface{} {
+			return d.partitionInstanceRings.Get(c).PartitionRing().ActivePartitionsCount()
+		})
+	}
+
+	ctx := user.InjectOrgID(context.Background(), tenantID)
+	ctx = limiter.ContextWithNewUnlimitedMemoryConsumptionTracker(ctx)
+	ctx = limiter.ContextWithNewSeriesLabelsDeduplicator(ctx, limiter.NewSeriesDeduplicatorMetrics(prometheus.NewPedanticRegistry()))
+
+	// The matcher doesn't pin a metric name, so the query fans out to all compartments.
+	result, err := d.MetricsForLabelMatchers(ctx, model.Earliest, model.Latest, &storage.SelectHints{Limit: limit}, mustEqualMatcher("bar", "baz"))
+	require.NoError(t, err)
+	assert.Len(t, result, limit)
 }
